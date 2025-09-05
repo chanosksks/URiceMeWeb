@@ -1,0 +1,259 @@
+/******************************************************
+ * ESP32 + L298N Linear Actuator via Firebase RTDB
+ * - Reads:  /devices/{deviceId}/desired/led   (bool)
+ * - Action: true  => extend for MOVE_MS, then stop
+ *           false => retract for MOVE_MS, then stop
+ * - Writes: /devices/{deviceId}/reported/led (same bool applied)
+ * - Writes: /devices/{deviceId}/status/lastSeen (sec)
+ * Notes:
+ * - Uses simple IN1/IN2 direction control (full speed).
+ * - Keep L298N ENA jumper ON, or set ENA_PIN HIGH below.
+ ******************************************************/
+
+#include <WiFi.h>
+#include <Firebase_ESP_Client.h>
+#include <addons/TokenHelper.h>
+#include <addons/RTDBHelper.h>
+#include <esp_task_wdt.h>
+#include <esp_idf_version.h>
+
+/* ===== Wi-Fi ===== */
+#define WIFI_SSID     "PLDT_Home_ED1A9"
+#define WIFI_PASSWORD "wowhihi05#"
+
+/* ===== Firebase ===== */
+#define API_KEY       "AIzaSyAOP63xAit0YcK87JKMDxsJnHu5WEbHfIc"
+#define DATABASE_URL  "https://uricemeapp-aac70-default-rtdb.firebaseio.com"
+#define DEVICE_EMAIL    "esp32-gate01@uricemeapp.dev"
+#define DEVICE_PASSWORD "uricemeapp123"
+
+/* ===== Device ===== */
+String deviceId = "esp32-001";
+
+/* ===== L298N Pins =====
+   IN1/IN2 -> Channel A direction pins
+   ENA: if you wired to ESP32, set ENA_USED=true and pick pin.
+        If you left the ENA jumper ON, set ENA_USED=false.
+*/
+const int IN1 = 13;
+const int IN2 = 12;
+
+const bool ENA_USED = false;
+const int  ENA_PIN  = 14;   // used only if ENA_USED == true
+
+/* ===== Motion timing =====
+   How long to drive in one direction per command before stopping.
+   Tune to match your actuator travel time (ms).
+*/
+unsigned long MOVE_MS = 5000;
+unsigned long PAUSE_MS = 200;  // short pause after stop (ms)
+
+/* ===== Firebase objects ===== */
+FirebaseData   fb;
+FirebaseAuth   auth;
+FirebaseConfig config;
+
+/* ===== Paths ===== */
+String basePath, desiredLedPath, reportedLedPath, statusOnlinePath, statusLastSeenPath;
+
+/* ===== Timers / state ===== */
+unsigned long lastPollMs    = 0;
+unsigned long lastHBMs      = 0;
+unsigned long lastSuccessMs = 0;
+int           failStreak    = 0;
+bool          applied       = false;  // last applied boolean
+
+/* ===== Motor helpers ===== */
+inline void motorStop() {
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, LOW);
+}
+
+inline void motorExtend() {
+  digitalWrite(IN1, HIGH);
+  digitalWrite(IN2, LOW);
+}
+
+inline void motorRetract() {
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, HIGH);
+}
+
+/* Drive in one direction for MOVE_MS, then stop */
+void performMove(bool goExtend) {
+  if (ENA_USED) digitalWrite(ENA_PIN, HIGH); // enable if you wired ENA
+  if (goExtend) motorExtend();
+  else          motorRetract();
+
+  unsigned long start = millis();
+  while (millis() - start < MOVE_MS) {
+    // Feed watchdog & Firebase background
+    esp_task_wdt_reset();
+    if (!Firebase.ready()) delay(5);
+    delay(5);
+  }
+
+  motorStop();
+  delay(PAUSE_MS);
+}
+
+/* ===== Diagnostics / recovery ===== */
+void okTouch() {
+  lastSuccessMs = millis();
+  failStreak    = 0;
+}
+
+void logErr(const char* label) {
+  Serial.printf("%s ERR: %s\n", label, fb.errorReason().c_str());
+}
+
+void rebeginFirebase() {
+  Serial.println("[RECOVERY] Re-begin Firebase…");
+  fb.clear();
+  Firebase.begin(&config, &auth);
+  Firebase.reconnectWiFi(true);
+  delay(300);
+}
+
+void reconnectWiFi() {
+  Serial.println("[RECOVERY] Reconnect Wi-Fi…");
+  WiFi.disconnect(true);
+  delay(300);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  for (int i=0;i<40 && WiFi.status()!=WL_CONNECTED; i++) delay(250);
+  if (WiFi.status()==WL_CONNECTED) Serial.println("[RECOVERY] Wi-Fi OK");
+  else                             Serial.println("[RECOVERY] Wi-Fi still down");
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  // Watchdog
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5,0,0)
+  esp_task_wdt_config_t twdt_config = {
+    .timeout_ms     = 10000,
+    .idle_core_mask = (1 << portNUM_PROCESSORS) - 1,
+    .trigger_panic  = true
+  };
+  esp_task_wdt_init(&twdt_config);
+  esp_task_wdt_add(NULL);
+#else
+  esp_task_wdt_init(10, true);
+  esp_task_wdt_add(NULL);
+#endif
+
+  // Motor pins
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  if (ENA_USED) {
+    pinMode(ENA_PIN, OUTPUT);
+    digitalWrite(ENA_PIN, HIGH);
+  }
+  motorStop();
+
+  // Build RTDB paths
+  basePath            = "/devices/" + deviceId;
+  desiredLedPath      = basePath + "/desired/led";
+  reportedLedPath     = basePath + "/reported/led";
+  statusOnlinePath    = basePath + "/status/online";
+  statusLastSeenPath  = basePath + "/status/lastSeen";
+
+  // Wi-Fi
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.print("Wi-Fi connecting");
+  while (WiFi.status() != WL_CONNECTED) { Serial.print("."); delay(350); }
+  Serial.println("\nWi-Fi connected");
+
+  // Firebase
+  config.api_key = API_KEY;
+  config.database_url = DATABASE_URL;
+  config.token_status_callback = tokenStatusCallback;
+  config.max_token_generation_retry = 5;
+
+  auth.user.email    = DEVICE_EMAIL;
+  auth.user.password = DEVICE_PASSWORD;
+
+  Firebase.begin(&config, &auth);
+  Firebase.reconnectWiFi(true);
+  delay(800);
+
+  Serial.printf("Signed in. UID: %s\n", auth.token.uid.c_str());
+  Serial.printf("DB URL: %s\n", DATABASE_URL);
+
+  // Mark online
+  if (!Firebase.RTDB.setBool(&fb, statusOnlinePath.c_str(), true)) {
+    logErr("SET status/online");
+  } else okTouch();
+
+  lastPollMs    = millis();
+  lastHBMs      = millis();
+  lastSuccessMs = millis();
+}
+
+void loop() {
+  esp_task_wdt_reset();
+
+  // Wi-Fi guard
+  if (WiFi.status() != WL_CONNECTED) {
+    reconnectWiFi();
+    delay(200);
+    return;
+  }
+
+  // Let library service background tasks
+  if (!Firebase.ready()) delay(25);
+
+  unsigned long now = millis();
+
+  // Poll desired every 1s
+  if (now - lastPollMs >= 1000) {
+    lastPollMs = now;
+
+    bool desired = false;
+    if (!Firebase.RTDB.getBool(&fb, desiredLedPath.c_str())) {
+      logErr("GET desired/led");
+      failStreak++;
+    } else if (fb.dataType() == "boolean") {
+      desired = fb.boolData();
+
+      if (desired != applied) {
+        Serial.printf("Command -> %s (actuator)\n", desired ? "EXTEND" : "RETRACT");
+
+        // Execute movement
+        performMove(desired);
+
+        // Record applied state matching the command we just executed
+        applied = desired;
+
+        // Report back
+        if (!Firebase.RTDB.setBool(&fb, reportedLedPath.c_str(), applied)) {
+          logErr("SET reported/led");
+          failStreak++;
+        } else okTouch();
+      } else {
+        okTouch();
+      }
+    }
+
+    // Recovery ladder
+    if (failStreak == 3) rebeginFirebase();
+    if (failStreak == 6) reconnectWiFi();
+    if (failStreak >= 9) { Serial.println("[RECOVERY] Soft reboot"); delay(200); ESP.restart(); }
+  }
+
+  // Heartbeat every 5s
+  if (now - lastHBMs >= 5000) {
+    lastHBMs = now;
+    if (!Firebase.RTDB.setInt(&fb, statusLastSeenPath.c_str(), (int)(now/1000))) {
+      logErr("SET status/lastSeen");
+      failStreak++;
+    } else okTouch();
+  }
+
+  delay(15);
+}
